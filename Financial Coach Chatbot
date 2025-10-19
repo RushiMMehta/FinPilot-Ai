@@ -1,0 +1,156 @@
+// server.js
+require('dotenv').config();
+const express = require('express');
+const axios = require('axios');
+const { OpenAIApi, Configuration } = require('openai');
+
+const app = express();
+app.use(express.json());
+
+const openai = new OpenAIApi(new Configuration({
+  apiKey: process.env.OPENAI_API_KEY,
+}));
+
+// --- Helper: fetch price data (example uses Alpha Vantage or placeholder)
+// Replace with your preferred market data provider; here's a generic function.
+async function fetchTickerSummary(ticker) {
+  // Example using Alpha Vantage (TIME_SERIES_INTRADAY) or another API
+  // This function should return { symbol, latestPrice, prevClose, changePercent, timestamp }
+  try {
+    const marketApiKey = process.env.MARKET_API_KEY;
+    // Example Alpha Vantage call (adjust to your provider and plan)
+    const resp = await axios.get('https://www.alphavantage.co/query', {
+      params: {
+        function: 'GLOBAL_QUOTE',
+        symbol: ticker,
+        apikey: marketApiKey,
+      }
+    });
+    const q = resp.data['Global Quote'] || {};
+    const latestPrice = q['05. price'] ? parseFloat(q['05. price']) : null;
+    const prevClose = q['08. previous close'] ? parseFloat(q['08. previous close']) : null;
+    const changePercent = q['10. change percent'] || null;
+    return {
+      symbol: ticker.toUpperCase(),
+      latestPrice,
+      prevClose,
+      changePercent,
+      raw: q
+    };
+  } catch (err) {
+    console.error('market fetch err', err?.response?.data || err.message);
+    return null;
+  }
+}
+
+// --- Helper: fetch recent headlines for the ticker (e.g., NewsAPI / Finnhub)
+async function fetchRecentNews(ticker, limit = 5) {
+  try {
+    const newsApiKey = process.env.NEWS_API_KEY;
+    // Example: NewsAPI.org (q param). Replace with your news provider.
+    const res = await axios.get('https://newsapi.org/v2/everything', {
+      params: {
+        q: `${ticker} OR "${ticker}" OR Tesla OR "TSLA"`,
+        language: 'en',
+        pageSize: limit,
+        sortBy: 'publishedAt',
+        apiKey: newsApiKey
+      }
+    });
+    if (!res.data || !res.data.articles) return [];
+    return res.data.articles.map(a => ({
+      title: a.title,
+      source: a.source?.name,
+      url: a.url,
+      publishedAt: a.publishedAt,
+      description: a.description
+    }));
+  } catch (err) {
+    console.error('news fetch err', err?.response?.data || err.message);
+    return [];
+  }
+}
+
+// --- Compose a context extract for LLM prompt
+function buildContextText(marketSummary, newsArticles) {
+  const parts = [];
+  if (marketSummary) {
+    parts.push(
+      `Market summary for ${marketSummary.symbol}:\n` +
+      `Latest price: ${marketSummary.latestPrice ?? 'N/A'}\n` +
+      `Previous close: ${marketSummary.prevClose ?? 'N/A'}\n` +
+      `Change: ${marketSummary.changePercent ?? 'N/A'}\n`
+    );
+  }
+  if (newsArticles && newsArticles.length) {
+    parts.push('Recent headlines:\n' + newsArticles.map((a, i) =>
+      `${i+1}. ${a.title} (${a.source}) — ${a.publishedAt}\n   ${a.url}`
+    ).join('\n'));
+  }
+  return parts.join('\n\n');
+}
+
+// --- Endpoint: chat
+app.post('/chat', async (req, res) => {
+  try {
+    const { question, ticker } = req.body;
+    if (!question) return res.status(400).json({ error: 'question required' });
+
+    // Optionally fetch market & news context if ticker provided
+    let marketSummary = null, news = [];
+    if (ticker) {
+      marketSummary = await fetchTickerSummary(ticker);
+      news = await fetchRecentNews(ticker);
+    }
+
+    const contextText = buildContextText(marketSummary, news);
+
+    // System prompt: define persona and behavior
+    const systemPrompt = `
+You are FinPilot AI, an AI financial coach. Answer clearly and politely for a general audience.
+If user asks about a specific ticker, use the provided market summary and headlines (if available).
+Always:
+ - Provide concise explanation first (1-3 sentences).
+ - Then give a brief cause analysis (why prices moved, citing headlines or market data if available).
+ - End with practical next steps (e.g., check fundamentals, diversify, consult a licensed advisor).
+ - When you cite news/headlines, include the source name and say \"(source)\".
+ - Include a clear short disclaimer: \"Not financial advice; consult a professional.\"
+`;
+
+    // Build user message with context
+    const userMessage = `
+User question: ${question}
+${ ticker ? `Ticker: ${ticker}` : '' }
+
+Context:
+${contextText || '(no market context provided)'}
+    `;
+
+    // Call OpenAI
+    const completion = await openai.createChatCompletion({
+      model: 'gpt-4o-mini', // or whichever you prefer and have access to
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userMessage }
+      ],
+      max_tokens: 600,
+      temperature: 0.2,
+    });
+
+    const aiText = completion.data.choices[0].message.content;
+    // Return response with sources
+    res.json({
+      answer: aiText,
+      context: {
+        marketSummary,
+        news
+      }
+    });
+  } catch (err) {
+    console.error('chat err', err?.response?.data || err.message);
+    res.status(500).json({ error: 'internal error', details: err?.message });
+  }
+});
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log(`FinPilot AI backend listening on ${PORT}`));
